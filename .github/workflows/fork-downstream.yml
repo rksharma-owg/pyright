@@ -1,0 +1,122 @@
+name: Fork downstream compatibility
+run-name: 'Pyright #12066 mypy_primer for ${{ inputs.target_sha }}'
+
+env:
+  NODE_VERSION: '24.22.2' # Shipped with VS Code.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Exact contribution commit to validate
+        required: true
+        type: string
+      baseline_sha:
+        description: Current upstream target commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  mypy_primer:
+    name: Fork downstream compatibility
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        shard-index: [0, 1, 2, 3, 4, 5, 6, 7]
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_sha }}
+          persist-credentials: false
+          path: pyright_to_test
+          fetch-depth: 2
+          fetch-tags: false
+      - name: Verify contribution and upstream base
+        shell: bash
+        working-directory: pyright_to_test
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+          BASELINE_SHA: ${{ inputs.baseline_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$TARGET_SHA" ]]
+          [[ "$(git rev-parse HEAD^)" == "$BASELINE_SHA" ]]
+          git diff --check "$BASELINE_SHA" "$TARGET_SHA"
+          echo "Source $TARGET_SHA, upstream base $BASELINE_SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - uses: pnpm/action-setup@5eea8caf49c844361c1e9ddc1324e179c54b58e9 # v6
+        with:
+          package_json_file: pyright_to_test/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install dependencies
+        run: |
+          python -m pip install -U pip
+          pip install git+https://github.com/hauntsaninja/mypy_primer.git
+      - name: Run mypy_primer
+        shell: bash
+        env:
+          PRIMER_SHA: ${{ inputs.target_sha }}
+          # mypy_primer installs both the PR and base commits. The base commit can contain
+          # historical peer dependency conflicts that should not block primer comparisons.
+          NPM_CONFIG_LEGACY_PEER_DEPS: 'true'
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+          # Avoid nondeterministic SymPy results caused by clearing Pyright's type cache near the default heap limit.
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          cd pyright_to_test
+          echo "new commit"
+          git rev-list --format=%s --max-count=1 "$PRIMER_SHA"
+          git branch new_commit "$PRIMER_SHA"
+
+          MERGE_BASE=$(git rev-parse "$PRIMER_SHA^1")
+          git checkout -b base_commit $MERGE_BASE
+          echo "base commit"
+          git rev-list --format=%s --max-count=1 base_commit
+          # Keep the old checker source at the merge base, but use this PR's
+          # dependency and bundler metadata so the old checkout can install and build.
+          mapfile -t BASE_BUILD_FILES < <(
+            git ls-tree -r --name-only "$PRIMER_SHA" |
+              grep -E '^(package(-lock)?\.json|pnpm-(lock|workspace)\.yaml|packages/[^/]+/package(-lock)?\.json|packages/[^/]+/rspack\.config\.js)$'
+          )
+          echo "Using build metadata for mypy_primer base:"
+          printf '%s\n' "${BASE_BUILD_FILES[@]}"
+          git checkout "$PRIMER_SHA" -- "${BASE_BUILD_FILES[@]}"
+          printf 'legacy-peer-deps=true\n' > .npmrc
+          git add .npmrc "${BASE_BUILD_FILES[@]}"
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git commit -m "Configure build dependencies for mypy_primer base"
+          echo "Prepared mypy_primer base_commit with generated package and rspack build metadata."
+
+          echo ''
+          cd ..
+          npm config set legacy-peer-deps true --location=user
+          npm config get legacy-peer-deps
+          # fail action if exit code isn't zero or one
+          (
+            mypy_primer \
+            --repo pyright_to_test \
+            --type-checker pyright \
+            --new new_commit --old base_commit \
+            --num-shards 8 --shard-index ${{ matrix.shard-index }} \
+            --debug \
+            --output concise \
+            | tee diff_${{ matrix.shard-index }}.txt
+          ) || [ $? -eq 1 ]
+      - name: Upload mypy_primer diff
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mypy_primer_diffs_${{ matrix.shard-index }}
+          path: diff_${{ matrix.shard-index }}.txt
