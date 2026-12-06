@@ -366,7 +366,9 @@ export class AutoImporter {
         }
 
         const dotCount = StringUtils.getCharacterCount(importSource, '.');
-        for (const autoSymbol of topLevelSymbols.getSymbols()) {
+        // A "from __future__ import" statement accepts only compiler feature names.
+        const symbols = importSource === '__future__' ? [] : topLevelSymbols.getSymbols();
+        for (const autoSymbol of symbols) {
             if (!this.shouldIncludeVariable(autoSymbol, fileProperties.isStub)) {
                 continue;
             }
